@@ -1,5 +1,6 @@
 import os
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from tkinter import ttk, filedialog, messagebox
 import pandas as pd
 
@@ -16,6 +17,8 @@ class ParserGUI:
         self.excel_df_dict = {}
         self.current_df_structured = pd.DataFrame()
         self.current_df_unique = pd.DataFrame()
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self._is_busy = False
 
         self._build_ui()
 
@@ -150,6 +153,33 @@ class ParserGUI:
              
         self._refresh_tree(tree, self.current_df_unique)
 
+    def _set_busy(self, busy: bool):
+        self._is_busy = busy
+        self.btn_step1.config(state=tk.DISABLED if busy else tk.NORMAL)
+        self.btn_step2.config(state=tk.DISABLED if busy else tk.NORMAL)
+        self.btn_step3.config(state=tk.DISABLED if busy else tk.NORMAL)
+        self.btn_export.config(state=tk.DISABLED if busy else tk.NORMAL)
+
+    def _background_runner(self, worker_fn, on_done, title: str):
+        if self._is_busy:
+            return
+        self._set_busy(True)
+        self.status_var.set(title)
+        future = self.executor.submit(worker_fn)
+        future.add_done_callback(lambda done: self.root.after(0, self._complete_background, done, on_done))
+
+    def _complete_background(self, future, on_done):
+        try:
+            result = future.result()
+        except Exception as exc:
+            self._set_busy(False)
+            self.status_var.set(f"Ошибка: {exc}")
+            messagebox.showerror("Ошибка", str(exc))
+            return
+
+        on_done(result)
+        self._set_busy(False)
+
     def _browse_excel(self):
         path = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx *.xls")])
         if path:
@@ -183,25 +213,36 @@ class ParserGUI:
         ep, s, c, pdf, key = self.excel_path_var.get(), self.sheet_var.get(), self.col_var.get(), self.pdf_egs_var.get(), self.api_key_var.get()
         if not ep or not s or not c:
             return messagebox.showerror("Ошибка", "Выберите Excel, лист и столбец.")
-        
-        df_src = self.excel_df_dict[s]
-        df_st, df_un = self.engine.extract_requisites_from_column(df_src, c)
-        
+
+        self._background_runner(
+            lambda: self._perform_step1(pdf, key, s, c),
+            self._finish_step1,
+            "Шаг 1: Извлекаю ЕГС..."
+        )
+
+    def _perform_step1(self, pdf: str, key: str, sheet_name: str, column_name: str):
+        df_src = self.excel_df_dict[sheet_name]
+        df_st, df_un = self.engine.extract_requisites_from_column(df_src, column_name)
+
         if pdf and key and GENAI_AVAILABLE:
             extr = GeminiPDFExtractor(key)
             reqs = df_un["Код_Реквизита"].tolist()
-            def prog(cur, tot, txt): 
-                self.status_var.set(txt)
-                self.root.update()
-            
+
+            def prog(cur, tot, txt):
+                print(txt)
+
             res = extr.enrich_requisites_with_gemini(pdf, reqs, prog)
             df_un = self.engine.merge_egs_results(df_un, res)
 
+        return df_st, df_un
+
+    def _finish_step1(self, result):
+        df_st, df_un = result
         self.current_df_structured = df_st
         self.current_df_unique = df_un
         self._refresh_tree(self.tree_mapping, self.current_df_unique)
         self._refresh_tree(self.tree_tz, self.current_df_structured)
-        
+
         self.btn_step2.config(state=tk.NORMAL)
         self.btn_export.config(state=tk.NORMAL)
         self.status_var.set("Шаг 1 завершен. Проверьте данные и нажмите Шаг 2.")
@@ -210,8 +251,14 @@ class ParserGUI:
         pdf_gvp, key = self.pdf_gvp_var.get(), self.api_key_var.get()
         if not pdf_gvp or not key:
             return messagebox.showerror("Ошибка", "Необходим PDF ГВП и API ключ.")
-        
-        # Подготовка данных для отправки
+
+        self._background_runner(
+            lambda: self._perform_step2(pdf_gvp, key),
+            self._finish_step2,
+            "Шаг 2: Маппинг с ГВП..."
+        )
+
+    def _perform_step2(self, pdf_gvp: str, key: str):
         records_to_map = []
         for _, row in self.current_df_unique.iterrows():
             records_to_map.append({
@@ -221,25 +268,37 @@ class ParserGUI:
             })
 
         extr = GeminiPDFExtractor(key)
-        def prog(cur, tot, txt): 
-            self.status_var.set(txt)
-            self.root.update()
-            
+
+        def prog(cur, tot, txt):
+            print(txt)
+
         gvp_res = extr.map_to_gvp_with_gemini(pdf_gvp, records_to_map, prog)
-        self.current_df_unique = self.engine.merge_gvp_results(self.current_df_unique, gvp_res)
-        
+        return self.engine.merge_gvp_results(self.current_df_unique.copy(), gvp_res)
+
+    def _finish_step2(self, result):
+        self.current_df_unique = result
         self._refresh_tree(self.tree_mapping, self.current_df_unique)
         self.btn_step3.config(state=tk.NORMAL)
         self.status_var.set("Шаг 2 завершен. Проверьте маппинг ГВП.")
 
     def _step3_tz(self):
-        self.status_var.set("Перестройка логических условий ТЗ...")
-        self.root.update()
-        
-        self.current_df_structured = self.engine.translate_tz_conditions(
-            self.current_df_structured, 
-            self.current_df_unique
+        self._background_runner(
+            self._perform_step3,
+            self._finish_step3,
+            "Перестройка логических условий ТЗ..."
         )
+
+    def _perform_step3(self):
+        key = self.api_key_var.get()
+        extr = GeminiPDFExtractor(key) if key and GENAI_AVAILABLE else None
+        return self.engine.translate_tz_conditions(
+            self.current_df_structured.copy(),
+            self.current_df_unique.copy(),
+            llm_extractor=extr
+        )
+
+    def _finish_step3(self, result):
+        self.current_df_structured = result
         self._refresh_tree(self.tree_tz, self.current_df_structured)
         self.status_var.set("ТЗ адаптировано! Готово к экспорту.")
 
